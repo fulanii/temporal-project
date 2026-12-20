@@ -16,18 +16,32 @@ Temporal handles this with **durable execution**: workflow state is persisted as
 ## How it works
 
 ```
-Payment provider ──► FastAPI webhook (planned) ──► PaymentWorkflow (one per payment)
-                     │                              │
-                     │ verify signature             ├─ charge_payment   retries until success
-                     │ start workflow               ├─ update_order     max 2 attempts
-                     │                              │    └─ on failure: refund, then fail the workflow
-                     │                              └─ send_receipt     retries until success
+Payment provider ──► FastAPI webhook ──► PaymentWorkflow (one per payment)
+                     │                    │
+                     │ verify HMAC        ├─ charge_payment   retries until success
+                     │ start workflow     ├─ update_order     max 2 attempts
+                     │                    │    └─ on failure: refund, then fail the workflow
+                     │                    └─ send_receipt     retries until success
 ```
 
-1. **Charge:** `charge_payment` charges the customer and returns a charge ID. It retries until it succeeds. If the charge never goes through, there is nothing to undo.
-2. **Update order:** `update_order` marks the order as paid. It gets at most 2 attempts, and `InvalidOrderError` is non-retryable, so it fails right away.
-3. **Saga compensation:** if `update_order` fails for good, the workflow runs `refund` (which retries until it succeeds, because a compensation must not give up). It then raises an `ApplicationError`, so the workflow shows as **Failed** in the UI with a clear reason.
-4. **Receipt:** `send_receipt` runs only after the order is updated. It is outside the saga on purpose: a failed email should never refund a payment.
+1. **Webhook:** `POST /webhook/payment` checks the request's HMAC signature, validates the body, and starts a `PaymentWorkflow` with `start_workflow`, so it replies right away instead of waiting for the payment to finish (see [Webhook](#webhook)).
+2. **Charge:** `charge_payment` charges the customer and returns a charge ID. It retries until it succeeds. If the charge never goes through, there is nothing to undo.
+3. **Update order:** `update_order` marks the order as paid. It gets at most 2 attempts, and `InvalidOrderError` is non-retryable, so it fails right away.
+4. **Saga compensation:** if `update_order` fails for good, the workflow runs `refund` (which retries until it succeeds, because a compensation must not give up). It then raises an `ApplicationError`, so the workflow shows as **Failed** in the UI with a clear reason.
+5. **Receipt:** `send_receipt` runs only after the order is updated. It is outside the saga on purpose: a failed email should never refund a payment.
+
+## Webhook
+
+`app/api.py` has one endpoint, `POST /webhook/payment`, that acts like a real payment provider's webhook receiver:
+
+1. FastAPI first validates the body against the `PaymentEvent` Pydantic model. Bad data returns **422** before any of the endpoint's code runs.
+2. Reads the **raw request body** and computes `HMAC-SHA256(SECRET_KEY, raw_body)`. The raw bytes matter: parsing the JSON and serializing it again can change them and break the signature.
+3. Compares it to the `X-Signature` header with `hmac.compare_digest` (constant time, so it doesn't leak timing information). A missing or wrong signature returns **401**.
+4. Starts the workflow on `payment-task-queue` and returns `{"status": "started", "workflow_id": ...}`.
+
+`scripts/send_events.py` plays the provider: the `WebhookScripts` class builds a fake event, signs the exact bytes it sends, and POSTs them. It can also send the same event several times (`--repeat`) or a wrong signature (`--bad-signature`).
+
+> **Not done yet:** the endpoint still starts the workflow with placeholder input and a random workflow ID, so a repeated event currently starts a new workflow each time. Next step: pass the event's fields to the workflow and use `event_id` as the workflow ID (see [Possible improvements](#possible-improvements)).
 
 ## Simulated services
 
@@ -59,9 +73,10 @@ The Python SDK's workflow sandbox catches many of these automatically.
 
 ## Stack
 
-- Python 3.14, [Temporal Python SDK](https://github.com/temporalio/sdk-python)
+- Python 3.13, [Temporal Python SDK](https://github.com/temporalio/sdk-python)
 - Temporal CLI dev server (local Temporal server + web UI)
-- FastAPI (planned, for the webhook endpoint)
+- FastAPI + Pydantic (webhook endpoint and request validation)
+- httpx (test webhook sender), python-dotenv (loads `SECRET_KEY` from `.env`)
 
 ## Project structure
 
@@ -73,12 +88,14 @@ The Python SDK's workflow sandbox catches many of these automatically.
 │   ├── models.py            # PaymentParams dataclass passed to activities
 │   ├── custom_exception.py  # InvalidOrderError (non-retryable)
 │   ├── worker.py            # Temporal worker
-│   └── api.py               # FastAPI webhook endpoint (planned)
+│   └── api.py               # FastAPI webhook: HMAC check, starts PaymentWorkflow
 ├── scripts/
-│   └── send_events.py       # starts a PaymentWorkflow directly
+│   └── send_events.py       # WebhookScripts: builds, signs and sends test webhooks
 ├── docs/
+│   ├── screenshots/         # images used in this readme
 │   ├── explanation.md       # what Temporal is, why and who uses it
 │   └── notes.md             # my learning notes
+├── .env                     # SECRET_KEY for webhook signatures (not committed)
 └── requirements.txt
 ```
 
@@ -89,13 +106,19 @@ The Python SDK's workflow sandbox catches many of these automatically.
 temporal server start-dev
 
 # 2. Install dependencies
-python -m venv venv-temporal && source venv-temporal/bin/activate
+python3.13 -m venv venv-temporal && source venv-temporal/bin/activate
 pip install -r requirements.txt
 
-# 3. Start the worker (separate terminal)
+# 3. Create .env in the project root with the webhook signing secret
+echo "SECRET_KEY=change-me" > .env
+
+# 4. Start the worker (separate terminal)
 cd app && python worker.py
 
-# 4. Start a payment workflow (separate terminal, from the project root)
+# 5. Start the API (separate terminal)
+cd app && uvicorn api:app --reload
+
+# 6. Send a signed test webhook (separate terminal, from the project root)
 python scripts/send_events.py
 ```
 
@@ -105,19 +128,38 @@ Then open the workflow in the Temporal UI to see each activity, its attempts and
 
 **Retries:** run `send_events.py` a few times. With a 30% failure rate on `charge_payment`, some runs show failed attempts in the worker logs and the UI, followed by an automatic retry that succeeds. There is no retry code in the project; Temporal handles it.
 
+**Bad signature:** `python scripts/send_events.py --bad-signature` returns 401, and no workflow is started.
+
 **Saga rollback:** temporarily set the failure rate in `update_order` to `1.0`. The UI shows 2 failed attempts, then `refund` runs, then the workflow is marked Failed with "order update failed, payment refunded".
 
 **Crash recovery:** start a payment, and once `charge_payment` has completed, kill the worker (`Ctrl+C`) during `update_order`. Start the worker again: the workflow resumes from `update_order` without charging again.
 
-## Roadmap
+## Screenshots
 
-- [x] `PaymentWorkflow` with charge, update order and receipt
-- [x] Retry policies, non-retryable errors and timeouts
-- [x] Saga compensation (refund when the order update fails)
-- [ ] FastAPI webhook: one endpoint that verifies the provider's HMAC signature and starts the workflow, using the event ID as the workflow ID so duplicate events are processed once
-- [ ] Human approval: payments above a threshold wait for an `approve` or `reject` signal
-- [ ] Idempotency keys on `charge_payment`, so a retried activity can never double-charge
-- [ ] Tests with Temporal's time-skipping test environment, plus replay tests against saved histories
+**Sending signed webhooks.** One event, then the same event 10 times with `--repeat 10`:
+
+![Terminal output of send_events.py sending one event, then the same event 10 times](docs/screenshots/webhook-send-events.png)
+
+**The Temporal UI.** Every webhook became a `PaymentWorkflow`. The 10 duplicate deliveries show up as 10 separate workflows, which is why using `event_id` as the workflow ID is the first item in [Possible improvements](#possible-improvements):
+
+![Temporal Web UI listing PaymentWorkflow runs: running, completed and failed](docs/screenshots/temporal-ui-workflows.png)
+
+## Done
+
+- `PaymentWorkflow` with charge, update order and receipt
+- Retry policies, non-retryable errors and timeouts
+- Saga compensation (refund when the order update fails)
+- FastAPI webhook that verifies the HMAC signature and starts the workflow
+- `WebhookScripts` test sender (signed events, repeats, bad signatures)
+
+## Possible improvements
+
+- Pass the event's fields to the workflow instead of placeholder input
+- Use `event_id` as the workflow ID, with an ID reuse policy that rejects duplicates, so a repeated event is processed once (right now `--repeat 10` starts 10 workflows)
+- Create the Temporal client once at startup instead of per request
+- Human approval: payments above a threshold wait for an `approve` or `reject` signal
+- Idempotency keys on `charge_payment`, so a retried activity can never double-charge
+- Tests with Temporal's time-skipping test environment, plus replay tests against saved histories
 
 ## What I learned
 
@@ -129,6 +171,9 @@ Then open the workflow in the Temporal UI to see each activity, its attempts and
 - **You catch `ActivityError`, not your own error.** Temporal wraps activity failures, so `except RuntimeError` in the workflow never caught anything.
 - **No worker = nothing happens.** A typo crashed my worker and the workflow just sat in "Running". I fixed it, restarted the worker, and it picked up right where it was.
 - **Workflow inputs are saved in history.** You can see them in the UI, so never pass things like card numbers; pass a token instead.
+- **Sign the raw bytes.** The webhook signature has to be checked against the exact bytes that arrived, and compared with `hmac.compare_digest`, not `==`.
+- **Duplicates aren't free.** Sending the same event 10 times started 10 workflows. Temporal can stop that, but only if the workflow ID comes from the event.
+- **Pre-release Python bites.** My venv was on a Python 3.14 alpha. Temporal worked, but importing FastAPI segfaulted. Rebuilding the venv on stable Python 3.13 fixed it.
 - **Use `start_workflow` in an API.** `execute_workflow` waits until the workflow is done (an approval could take days), so the webhook would time out.
 
 ## About me
