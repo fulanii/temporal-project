@@ -1,5 +1,7 @@
 # Durable Payments Pipeline
 
+> **Learning / portfolio project.** I built this to learn [Temporal](https://temporal.io) by building something real, step by step. Activities are simulated (no real payments or database); see [Simulated services](#simulated-services).
+
 Payment events processed as durable [Temporal](https://temporal.io) workflows in Python. Each payment runs as a workflow that survives worker crashes, retries failed steps automatically, and refunds the customer if a later step fails.
 
 <!-- Add the crash-recovery GIF here once recorded -->
@@ -116,11 +118,26 @@ Then open the workflow in the Temporal UI to see each activity, its attempts and
 - [ ] Human approval: payments above a threshold wait for an `approve` or `reject` signal
 - [ ] Idempotency keys on `charge_payment`, so a retried activity can never double-charge
 - [ ] Tests with Temporal's time-skipping test environment, plus replay tests against saved histories
-- [ ] Activity worker in Go (cross-language workers on the same task queue)
 
 ## What I learned
 
-<!-- Fill in while building: surprises, gotchas, things the docs didn't make obvious -->
+- **Temporal retries for you.** First run, `charge_payment` failed and Temporal just retried it until it worked. Zero retry code from me.
+- **Workflow = the recipe, activities = the steps.** The workflow decides everything: what runs, in what order, what to do on failure. The client only sends the input data.
+- **Activities do the I/O, workflows stay deterministic.** `random` and `asyncio.sleep` are fine in activities, never in the workflow, because Temporal replays workflow code after a crash.
+- **Not every failure is equal.** Charge fails → stop. Order update fails → refund (saga). Email fails → don't refund someone because an email failed, so `send_receipt` sits outside the saga.
+- **Default retries are forever.** My refund never ran until I limited `update_order` with `maximum_attempts`. Refunds stay on unlimited retries on purpose: a compensation shouldn't give up.
+- **You catch `ActivityError`, not your own error.** Temporal wraps activity failures, so `except RuntimeError` in the workflow never caught anything.
+- **No worker = nothing happens.** A typo crashed my worker and the workflow just sat in "Running". I fixed it, restarted the worker, and it picked up right where it was.
+- **Workflow inputs are saved in history.** You can see them in the UI, so never pass things like card numbers; pass a token instead.
+- **Use `start_workflow` in an API.** `execute_workflow` waits until the workflow is done (an approval could take days), so the webhook would time out.
+
+## About me
+
+I'm Yassine, a software engineer who likes understanding how systems behave when things break. This project is part of how I learn: pick a tool, build something real with it, and write down what surprised me along the way.
+
+<!-- TODO: add links -->
+<!-- - GitHub: https://github.com/<username> -->
+<!-- - LinkedIn: https://linkedin.com/in/<username> -->
 
 ## License
 
