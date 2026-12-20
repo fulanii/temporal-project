@@ -1,40 +1,50 @@
 # Durable Payments Pipeline
- 
-Payment webhooks processed as durable [Temporal](https://temporal.io) workflows in Python. Each event runs as a workflow that survives worker crashes, retries failed steps safely, rolls back on failure, and never processes the same payment twice.
- 
+
+Payment events processed as durable [Temporal](https://temporal.io) workflows in Python. Each payment runs as a workflow that survives worker crashes, retries failed steps automatically, and refunds the customer if a later step fails.
+
 <!-- Add the crash-recovery GIF here once recorded -->
 <!-- ![Worker crash and recovery demo](docs/crash-recovery.gif) -->
- 
+
 ## Why this exists
- 
-Payment webhooks are where a lot of production bugs live: the same event arrives twice, a downstream call times out halfway through, a worker restarts mid-charge. The usual fixes (retry loops, status columns, cron jobs that "clean up") get messy fast.
- 
+
+Payment processing is where a lot of production bugs live: the same event arrives twice, a downstream call times out halfway through, a worker restarts mid-charge. The usual fixes (retry loops, status columns, cron jobs that "clean up") get messy fast.
+
 Temporal handles this with **durable execution**: workflow state is persisted as an event history, so if a worker dies, another one replays the history and continues exactly where the last one stopped. This project is a small, end-to-end example of that applied to payments.
- 
+
 ## How it works
- 
+
 ```
-Payment provider ──► FastAPI webhook ──► Temporal workflow (one per event)
-                     │                     │
-                     │ verify signature    ├─ charge_payment     (activity, retries + timeout)
-                     │ dedupe event ID     ├─ update_order       (activity, retries + timeout)
-                     │                     ├─ send_receipt       (activity, retries + timeout)
-                     │                     ├─ wait for approval  (signal, large amounts only)
-                     │                     └─ compensate on failure (saga: undo earlier steps)
-                     ▼
-                  PostgreSQL (orders, processed events)
+Payment provider ──► FastAPI webhook (planned) ──► PaymentWorkflow (one per payment)
+                     │                              │
+                     │ verify signature             ├─ charge_payment   retries until success
+                     │ start workflow               ├─ update_order     max 2 attempts
+                     │                              │    └─ on failure: refund, then fail the workflow
+                     │                              └─ send_receipt     retries until success
 ```
- 
-1. **Webhook endpoint** (`FastAPI`) verifies the HMAC signature and starts a workflow using the event ID as the workflow ID. Temporal rejects duplicate workflow IDs, so a replayed or duplicate event is only processed once.
-2. **Activities** do the side effects (charge, update order, send receipt). Each has a retry policy and timeouts.
-3. **Saga compensation:** if a later step fails after retries, the workflow runs compensating activities in reverse order (for example, refund the charge if the order update fails).
-4. **Human approval:** payments above a threshold pause and wait for an `approve` or `reject` signal before charging.
- 
+
+1. **Charge:** `charge_payment` charges the customer and returns a charge ID. It retries until it succeeds. If the charge never goes through, there is nothing to undo.
+2. **Update order:** `update_order` marks the order as paid. It gets at most 2 attempts, and `InvalidOrderError` is non-retryable, so it fails right away.
+3. **Saga compensation:** if `update_order` fails for good, the workflow runs `refund` (which retries until it succeeds, because a compensation must not give up). It then raises an `ApplicationError`, so the workflow shows as **Failed** in the UI with a clear reason.
+4. **Receipt:** `send_receipt` runs only after the order is updated. It is outside the saga on purpose: a failed email should never refund a payment.
+
+## Simulated services
+
+Every activity is simulated with `asyncio.sleep` (latency) and `random` (failures), so retries and the saga can be seen without real accounts. In production each one would be replaced by a real API or database call:
+
+| Activity | Simulates | Failure rate | Would be replaced by |
+| --- | --- | --- | --- |
+| `charge_payment` | Charging the customer | 30% | Payment provider API (e.g. Stripe), with an idempotency key |
+| `update_order` | Marking the order as paid | ~3% | Database write (e.g. PostgreSQL) |
+| `send_receipt` | Sending the confirmation email | 40% | Email API (e.g. Resend, AWS SES) |
+| `refund` | Refunding the charge | 10% | Payment provider refund API |
+
+`random` and `asyncio.sleep` are fine inside activities. They are never used inside the workflow, because they would break determinism (see below).
+
 ## Determinism
- 
-Temporal replays workflow code to rebuild state, so workflow code must be deterministic: the same history must always produce the same commands. Things that break this, and how this project avoids them:
- 
-| Source of non-determinism | Why it breaks replay | What this project does instead |
+
+Temporal replays workflow code to rebuild state, so workflow code must be deterministic: the same history must always produce the same commands. The workflow follows these rules:
+
+| Source of non-determinism | Why it breaks replay | Deterministic alternative |
 | --- | --- | --- |
 | `datetime.now()` / `time.time()` | Different value on replay | `workflow.now()` |
 | `random` / `uuid4()` | Different value on replay | `workflow.random()` / `workflow.uuid4()` |
@@ -42,94 +52,76 @@ Temporal replays workflow code to rebuild state, so workflow code must be determ
 | Iterating unordered collections | Order can differ between runs | Sorted or ordered structures only |
 | Threads, `asyncio.sleep` | Not recorded in history | `workflow.sleep()` and Temporal timers |
 | Changing workflow code with runs in flight | Old histories no longer match | `workflow.patched()` for versioned changes |
- 
-The Python SDK's workflow sandbox catches many of these automatically. The test suite also includes **replay tests** that run saved workflow histories through Temporal's `Replayer`, so a change that breaks determinism fails CI before it reaches production.
- 
+
+The Python SDK's workflow sandbox catches many of these automatically.
+
 ## Stack
- 
+
 - Python 3.14, [Temporal Python SDK](https://github.com/temporalio/sdk-python)
-- FastAPI (webhook endpoint)
-- PostgreSQL (orders, processed events)
-- Docker Compose (Temporal dev server, Postgres)
-- pytest (unit, workflow and replay tests), GitHub Actions (CI)
- 
+- Temporal CLI dev server (local Temporal server + web UI)
+- FastAPI (planned, for the webhook endpoint)
+
 ## Project structure
- 
+
 ```
 .
 ├── app/
-│   ├── api.py            # FastAPI webhook endpoint
-│   ├── workflows.py      # PaymentWorkflow (deterministic orchestration)
-│   ├── activities.py     # charge, update order, send receipt, compensations
-│   ├── signatures.py     # webhook HMAC verification
-│   └── worker.py         # Temporal worker
-├── tests/
-│   ├── test_workflow.py  # happy path, retries, saga, approval signal
-│   ├── test_idempotency.py
-│   ├── test_replay.py    # determinism checks against saved histories
-│   └── histories/        # saved workflow histories for replay tests
+│   ├── workflows.py         # PaymentWorkflow (deterministic orchestration + saga)
+│   ├── activities.py        # charge, update order, send receipt, refund (simulated)
+│   ├── models.py            # PaymentParams dataclass passed to activities
+│   ├── custom_exception.py  # InvalidOrderError (non-retryable)
+│   ├── worker.py            # Temporal worker
+│   └── api.py               # FastAPI webhook endpoint (planned)
 ├── scripts/
-│   └── send_event.py     # sends signed test webhooks (including duplicates)
-├── docker-compose.yml
-└── README.md
+│   └── send_events.py       # starts a PaymentWorkflow directly
+├── docs/
+│   ├── explanation.md       # what Temporal is, why and who uses it
+│   └── notes.md             # my learning notes
+└── requirements.txt
 ```
- 
+
 ## Run it locally
- 
+
 ```bash
-# 1. Start Temporal and Postgres
-docker compose up -d
- 
+# 1. Start the Temporal dev server (UI at http://localhost:8233)
+temporal server start-dev
+
 # 2. Install dependencies
-python -m venv .venv && source .venv/bin/activate
+python -m venv venv-temporal && source venv-temporal/bin/activate
 pip install -r requirements.txt
- 
-# 3. Start the worker and the API (separate terminals)
-python -m app.worker
-uvicorn app.api:app --reload
- 
-# 4. Send a test payment webhook
-python scripts/send_event.py --amount 4999
- 
-# 5. Watch workflows in the Temporal UI
-open http://localhost:8233
+
+# 3. Start the worker (separate terminal)
+cd app && python worker.py
+
+# 4. Start a payment workflow (separate terminal, from the project root)
+python scripts/send_events.py
 ```
- 
+
+Then open the workflow in the Temporal UI to see each activity, its attempts and any failures.
+
 ## Try the failure cases
- 
-```bash
-# Duplicate delivery: same event sent 3 times, processed once
-python scripts/send_event.py --amount 4999 --repeat 3
- 
-# Large payment: waits for approval
-python scripts/send_event.py --amount 250000
-temporal workflow signal --workflow-id <event-id> --name approve
- 
-# Saga rollback: force the order update to fail
-python scripts/send_event.py --amount 4999 --fail-step update_order
-```
- 
-**Crash recovery:** send a payment, kill the worker (`Ctrl+C`) while it's mid-workflow, then start it again. The workflow resumes from the last completed step without repeating the charge.
- 
-## Tests
- 
-```bash
-pytest
-```
- 
-- Workflow tests use Temporal's time-skipping test environment, so retries and timers run instantly.
-- Replay tests load histories from `tests/histories/` and fail if current workflow code would produce different commands.
- 
+
+**Retries:** run `send_events.py` a few times. With a 30% failure rate on `charge_payment`, some runs show failed attempts in the worker logs and the UI, followed by an automatic retry that succeeds. There is no retry code in the project; Temporal handles it.
+
+**Saga rollback:** temporarily set the failure rate in `update_order` to `1.0`. The UI shows 2 failed attempts, then `refund` runs, then the workflow is marked Failed with "order update failed, payment refunded".
+
+**Crash recovery:** start a payment, and once `charge_payment` has completed, kill the worker (`Ctrl+C`) during `update_order`. Start the worker again: the workflow resumes from `update_order` without charging again.
+
+## Roadmap
+
+- [x] `PaymentWorkflow` with charge, update order and receipt
+- [x] Retry policies, non-retryable errors and timeouts
+- [x] Saga compensation (refund when the order update fails)
+- [ ] FastAPI webhook: one endpoint that verifies the provider's HMAC signature and starts the workflow, using the event ID as the workflow ID so duplicate events are processed once
+- [ ] Human approval: payments above a threshold wait for an `approve` or `reject` signal
+- [ ] Idempotency keys on `charge_payment`, so a retried activity can never double-charge
+- [ ] Tests with Temporal's time-skipping test environment, plus replay tests against saved histories
+- [ ] Activity worker in Go (cross-language workers on the same task queue)
+
 ## What I learned
- 
-<!-- Fill in after building: surprises, gotchas, things the docs didn't make obvious -->
- 
-## Possible next steps
- 
-- Activity worker in Go (cross-language workers on the same task queue)
-- Load test with hundreds of concurrent workflows and tuned worker concurrency
-- Real Stripe test-mode integration instead of the simulated provider
- 
+
+<!-- Fill in while building: surprises, gotchas, things the docs didn't make obvious -->
+
 ## License
- 
+
 MIT
